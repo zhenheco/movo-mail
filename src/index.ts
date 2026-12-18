@@ -13,7 +13,7 @@ import type { AccessEnv } from "./middleware/access";
 import { accessAuth } from "./middleware/access";
 import { apiRoutes } from "./api/routes";
 import { handleInbound } from "./email/inbound";
-import { isManagedAddress } from "./db";
+import { getMailboxByAddress } from "./db";
 import { buildSentryOptions } from "./sentry";
 
 const app = new Hono<AccessEnv>();
@@ -90,7 +90,10 @@ const worker = {
    * Note: higher-priority CF Email Routing rules (e.g. priss@ / kee@) forward
    * those addresses upstream, so they never reach this catch-all handler.
    *
-   * Resilience: an isManagedAddress() failure is treated as NON-managed (we
+   * Aliases resolve to their target mailbox, so M365 routing and CF copies key
+   * off the TARGET address, not message.to.
+   *
+   * Resilience: a getMailboxByAddress() failure is treated as NON-managed (we
    * forward rather than risk dropping). A forward() rejection is caught and
    * logged — we deliberately do not rethrow here, since the message has already
    * been classified as non-storable and re-running email() would re-forward.
@@ -102,10 +105,10 @@ const worker = {
   ): Promise<void> {
     // Default to NON-managed on classification failure: forwarding is safe
     // (never drops), whereas treating an unknown as managed would lose the mail.
-    const managed = await isManagedAddress(env, message.to).catch(() => false);
+    const mailbox = await getMailboxByAddress(env, message.to).catch(() => null);
 
-    if (managed) {
-      const m365Destination = M365_ROUTE[message.to.trim().toLowerCase()];
+    if (mailbox) {
+      const m365Destination = M365_ROUTE[mailbox.address.trim().toLowerCase()];
       if (!m365Destination) {
         ctx.waitUntil(handleInbound(message, env));
         return;

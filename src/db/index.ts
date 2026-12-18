@@ -629,18 +629,23 @@ export async function searchMessagesForOwner(
  * write path (createMailbox stores the normalized address). Without this an
  * inbound message addressed `Sales@movo.com.my` would not match a mailbox stored
  * as `sales@movo.com.my` and would be mis-classified as non-managed.
+ * Falls back to the target mailbox of a `mailbox_aliases` row; a real mailbox address always wins.
  */
 export async function getMailboxByAddress(
   env: Env,
   addr: string,
 ): Promise<Mailbox | null> {
   return guard("getMailboxByAddress", async () => {
+    const address = normalizeAddress(addr);
     const row = await env.DB.prepare(
-      `SELECT id, address, display_name, owner_id, kind, created_at, updated_at
-         FROM mailboxes
-        WHERE address = ?`,
+      `SELECT m.id, m.address, m.display_name, m.owner_id, m.kind, m.created_at, m.updated_at
+         FROM mailboxes m
+        WHERE m.address = ?
+           OR m.id = (SELECT mailbox_id FROM mailbox_aliases WHERE address = ?)
+        ORDER BY m.address = ? DESC
+        LIMIT 1`,
     )
-      .bind(normalizeAddress(addr))
+      .bind(address, address, address)
       .first<Mailbox>();
     return row ? { ...row } : null;
   });
