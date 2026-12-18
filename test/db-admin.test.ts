@@ -30,6 +30,7 @@ import {
   isManagedAddress,
   MailboxExistsError,
 } from "../src/db";
+import { handleInbound } from "../src/email/inbound";
 import type { Env } from "../src/types";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -118,6 +119,8 @@ function makeEnv(): Env {
   db.exec(loadMigration("0002_user_role.sql"));
   db.exec(loadMigration("0003_mailboxes_address_unique.sql"));
   db.exec(loadMigration("0004_shared_mailboxes.sql"));
+  db.exec(loadMigration("0005_send_log_mailbox.sql"));
+  db.exec(loadMigration("0006_mailbox_aliases.sql"));
   return { DB: makeD1(db) } as unknown as Env;
 }
 
@@ -531,6 +534,112 @@ describe("db admin (real SQL via node:sqlite, 0001+0002 applied)", () => {
         displayName: null,
       });
       expect(await isManagedAddress(env, "x' OR '1'='1")).toBe(false);
+    });
+  });
+
+  describe("mailbox aliases (0006)", () => {
+    async function addAlias(address: string, mailboxId: string): Promise<void> {
+      await env.DB.prepare(
+        `INSERT INTO mailbox_aliases (address, mailbox_id, created_at) VALUES (?, ?, ?)`,
+      )
+        .bind(address, mailboxId, 0)
+        .run();
+    }
+
+    it("resolves an alias address (any casing) to its target mailbox", async () => {
+      const { id } = await createMailbox(env, {
+        address: "customerservice@movo.com.my",
+        displayName: "CS",
+        ownerEmail: null,
+      });
+      await addAlias("service@movo.com.my", id);
+
+      const mb = await getMailboxByAddress(env, " Service@Movo.com.my ");
+      expect(mb?.id).toBe(id);
+      expect(mb?.address).toBe("customerservice@movo.com.my");
+      expect(await isManagedAddress(env, "service@movo.com.my")).toBe(true);
+    });
+
+    it("returns null / non-managed when neither a mailbox nor an alias exists", async () => {
+      expect(await getMailboxByAddress(env, "service@movo.com.my")).toBeNull();
+      expect(await isManagedAddress(env, "service@movo.com.my")).toBe(false);
+    });
+
+    it("rejects an alias equal to an existing mailbox address (trigger)", async () => {
+      const a = await createMailbox(env, { address: "a@movo.com.my", displayName: null, ownerEmail: null });
+      const b = await createMailbox(env, { address: "b@movo.com.my", displayName: null, ownerEmail: null });
+      await expect(addAlias("a@movo.com.my", b.id)).rejects.toThrow(
+        /alias collides with mailbox address/,
+      );
+      await addAlias("c@movo.com.my", b.id);
+      await expect(
+        env.DB.prepare(`UPDATE mailbox_aliases SET address = ? WHERE address = ?`)
+          .bind("a@movo.com.my", "c@movo.com.my")
+          .run(),
+      ).rejects.toThrow(/alias collides with mailbox address/);
+      expect((await getMailboxByAddress(env, "a@movo.com.my"))?.id).toBe(a.id);
+    });
+
+    it("a real mailbox address wins over an alias row", async () => {
+      const target = await createMailbox(env, { address: "t@movo.com.my", displayName: null, ownerEmail: null });
+      await addAlias("x@movo.com.my", target.id);
+      // Bypass the trigger to simulate a pre-existing conflicting row.
+      await env.DB.prepare(
+        `INSERT INTO mailboxes (id, address, display_name, owner_id, kind, created_at, updated_at)
+         VALUES ('real-x', 'x@movo.com.my', NULL, NULL, 'personal', 0, 0)`,
+      ).run();
+      expect((await getMailboxByAddress(env, "x@movo.com.my"))?.id).toBe("real-x");
+    });
+
+    it("createMailbox refuses an existing alias address", async () => {
+      const { id } = await createMailbox(env, { address: "cs@movo.com.my", displayName: null, ownerEmail: null });
+      await addAlias("service@movo.com.my", id);
+      await expect(
+        createMailbox(env, { address: "Service@movo.com.my", displayName: null, ownerEmail: null }),
+      ).rejects.toBeInstanceOf(MailboxExistsError);
+    });
+
+    it("inbound mail to an alias is stored in the target mailbox", async () => {
+      const { id } = await createMailbox(env, {
+        address: "customerservice@movo.com.my",
+        displayName: "CS",
+        ownerEmail: null,
+      });
+      await addAlias("service@movo.com.my", id);
+      const puts: string[] = [];
+      env = {
+        ...env,
+        MAIL_R2: { async put(key: string) { puts.push(key); return { key }; } } as unknown as R2Bucket,
+      };
+      const raw = new TextEncoder().encode(
+        [
+          "From: Alice <alice@example.com>",
+          "To: service@movo.com.my",
+          "Subject: Alias test",
+          "Message-ID: <alias-1@example.com>",
+          "Content-Type: text/plain; charset=utf-8",
+          "",
+          "Hi",
+          "",
+        ].join("\r\n"),
+      );
+      await handleInbound(
+        {
+          from: "alice@example.com",
+          to: "service@movo.com.my",
+          rawSize: raw.byteLength,
+          raw: new ReadableStream<Uint8Array>({
+            start(c) { c.enqueue(raw); c.close(); },
+          }),
+        } as unknown as Parameters<typeof handleInbound>[0],
+        env,
+      );
+
+      const { results } = await env.DB.prepare(
+        `SELECT mailbox_id, subject FROM messages`,
+      ).all<{ mailbox_id: string; subject: string }>();
+      expect(results).toEqual([{ mailbox_id: id, subject: "Alias test" }]);
+      expect(puts).toHaveLength(1);
     });
   });
 });

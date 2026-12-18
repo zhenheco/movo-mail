@@ -130,6 +130,7 @@ function migrationSql(): string {
     "0003_mailboxes_address_unique.sql",
     "0004_shared_mailboxes.sql",
     "0005_send_log_mailbox.sql",
+    "0006_mailbox_aliases.sql",
   ]
     .map((name) => readFileSync(join(here, "..", "migrations", name), "utf8"))
     .join("\n");
