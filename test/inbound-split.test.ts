@@ -9,15 +9,15 @@
  *     NEVER be dropped.
  *
  * These tests pin that branching contract by mocking the two collaborators
- * (isManagedAddress + handleInbound) and asserting which path runs.
+ * (getMailboxByAddress + handleInbound) and asserting which path runs.
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import type { Env } from "../src/types";
+import type { Env, Mailbox } from "../src/types";
 
 // Mock the DB classifier and the storage handler so we observe ONLY the routing
 // decision made by email() — not D1/R2 side effects.
-// Spread the real module so only isManagedAddress is stubbed. This keeps the
+// Spread the real module so only getMailboxByAddress is stubbed. This keeps the
 // mocked `../src/db` registry complete — every other export (getMailboxesForUser,
 // meRoutes' deps, etc.) stays real — so if vitest's module registry is shared
 // with a sibling suite, the partial mock can never leave those exports undefined.
@@ -25,7 +25,7 @@ vi.mock("../src/db", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/db")>();
   return {
     ...actual,
-    isManagedAddress: vi.fn(),
+    getMailboxByAddress: vi.fn(),
   };
 });
 vi.mock("../src/email/inbound", () => ({
@@ -33,7 +33,7 @@ vi.mock("../src/email/inbound", () => ({
 }));
 
 import worker from "../src/index";
-import { isManagedAddress } from "../src/db";
+import { getMailboxByAddress } from "../src/db";
 import { handleInbound } from "../src/email/inbound";
 
 const FALLBACK = "acejou27@example.com";
@@ -72,13 +72,18 @@ function fakeCtx() {
 
 const env = { FALLBACK_FORWARD: FALLBACK } as unknown as Env;
 
+/** A resolved mailbox row; only `address` matters to email(). */
+function mailbox(address: string): Mailbox {
+  return { address: address.trim().toLowerCase() } as unknown as Mailbox;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
 });
 
 describe("email() inbound split", () => {
   it("stores managed mail via waitUntil(handleInbound) and does NOT forward", async () => {
-    vi.mocked(isManagedAddress).mockResolvedValue(true);
+    vi.mocked(getMailboxByAddress).mockImplementation(async (_env, a) => mailbox(a));
     const forward = vi.fn().mockResolvedValue(undefined);
     const message = fakeMessage("priss@movo.com.my", forward);
     const { ctx, waitUntil, settle } = fakeCtx();
@@ -94,7 +99,7 @@ describe("email() inbound split", () => {
   });
 
   it("stores routed mail with CF copies before forwarding it to Microsoft 365", async () => {
-    vi.mocked(isManagedAddress).mockResolvedValue(true);
+    vi.mocked(getMailboxByAddress).mockImplementation(async (_env, a) => mailbox(a));
     const forward = vi.fn().mockResolvedValue(undefined);
     const message = fakeMessage("hello@movo.com.my", forward);
     const { ctx, waitUntil, settle } = fakeCtx();
@@ -112,7 +117,7 @@ describe("email() inbound split", () => {
   });
 
   it("routes the customer service address and keeps the Priss/Suzanne copies", async () => {
-    vi.mocked(isManagedAddress).mockResolvedValue(true);
+    vi.mocked(getMailboxByAddress).mockImplementation(async (_env, a) => mailbox(a));
     const forward = vi.fn().mockResolvedValue(undefined);
     const message = fakeMessage("customerservice@movo.com.my", forward);
     const { ctx, settle } = fakeCtx();
@@ -129,13 +134,35 @@ describe("email() inbound split", () => {
     );
   });
 
+  it("routes an alias by its TARGET mailbox: CF copies + target's Microsoft 365 address", async () => {
+    vi.mocked(getMailboxByAddress).mockResolvedValue(
+      mailbox("customerservice@movo.com.my"),
+    );
+    const forward = vi.fn().mockResolvedValue(undefined);
+    const message = fakeMessage("Service@movo.com.my", forward);
+    const { ctx, settle } = fakeCtx();
+
+    await worker.email!(message, env, ctx);
+    await settle();
+
+    expect(handleInbound).toHaveBeenCalledWith(message, env, [
+      "priss@movo.com.my",
+      "suzanne@movo.com.my",
+    ]);
+    expect(forward).toHaveBeenCalledTimes(1);
+    expect(forward).toHaveBeenCalledWith(
+      "customerservice@movocommy.onmicrosoft.com",
+    );
+    expect(forward).not.toHaveBeenCalledWith(FALLBACK);
+  });
+
   it.each([
     "finance@movo.com.my",
     "refund@movo.com.my",
     "merchantpayment@movo.com.my",
     "movopartnerpayment@movo.com.my",
   ])("routes %s to the Finance Microsoft 365 mailbox", async (recipient) => {
-    vi.mocked(isManagedAddress).mockResolvedValue(true);
+    vi.mocked(getMailboxByAddress).mockImplementation(async (_env, a) => mailbox(a));
     const forward = vi.fn().mockResolvedValue(undefined);
     const message = fakeMessage(recipient, forward);
     const { ctx, settle } = fakeCtx();
@@ -147,7 +174,7 @@ describe("email() inbound split", () => {
   });
 
   it("forwards non-managed mail to FALLBACK_FORWARD exactly once and does NOT store", async () => {
-    vi.mocked(isManagedAddress).mockResolvedValue(false);
+    vi.mocked(getMailboxByAddress).mockResolvedValue(null);
     const forward = vi.fn().mockResolvedValue(undefined);
     const message = fakeMessage("stranger@movo.com.my", forward);
     const { ctx, settle } = fakeCtx();
@@ -160,8 +187,8 @@ describe("email() inbound split", () => {
     expect(handleInbound).not.toHaveBeenCalled();
   });
 
-  it("treats an isManagedAddress failure as non-managed and forwards (never drops)", async () => {
-    vi.mocked(isManagedAddress).mockRejectedValue(new Error("D1 down"));
+  it("treats a getMailboxByAddress failure as non-managed and forwards (never drops)", async () => {
+    vi.mocked(getMailboxByAddress).mockRejectedValue(new Error("D1 down"));
     const forward = vi.fn().mockResolvedValue(undefined);
     const message = fakeMessage("oops@movo.com.my", forward);
     const { ctx, settle } = fakeCtx();
@@ -175,7 +202,7 @@ describe("email() inbound split", () => {
   });
 
   it("does not let a forward rejection escape email(), and does NOT also store", async () => {
-    vi.mocked(isManagedAddress).mockResolvedValue(false);
+    vi.mocked(getMailboxByAddress).mockResolvedValue(null);
     const forward = vi.fn().mockRejectedValue(new Error("forward failed"));
     const message = fakeMessage("stranger@movo.com.my", forward);
     const { ctx, settle } = fakeCtx();
@@ -190,7 +217,7 @@ describe("email() inbound split", () => {
   });
 
   it("rejects non-managed mail when FALLBACK_FORWARD is unset instead of dropping it", async () => {
-    vi.mocked(isManagedAddress).mockResolvedValue(false);
+    vi.mocked(getMailboxByAddress).mockResolvedValue(null);
     const forward = vi.fn().mockResolvedValue(undefined);
     const setReject = vi.fn();
     const message = fakeMessage("stranger@movo.com.my", forward, setReject);
